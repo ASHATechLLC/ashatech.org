@@ -3,8 +3,8 @@
  *
  *   node tools/test/run.mjs
  *
- * Browser-dependent behaviour (the Web Audio chain, the limiter worklet, the
- * WebNN path, the interface) is covered by tools/e2e/*.
+ * Browser-dependent behaviour (the Web Audio chain, the WebNN path, the
+ * interface) is covered by tools/e2e/*.
  */
 
 import { readFileSync } from 'node:fs';
@@ -31,6 +31,7 @@ import {
   BUTTERWORTH_Q_DB, octaveSmooth,
 } from '../../apps/master/js/dsp/response.js';
 import { makeupFor } from '../../apps/master/js/audio/chain.js';
+import { limit, runningMinimum, movingAverage } from '../../apps/master/js/dsp/limiter.js';
 
 /* --------------------------------------------------------------- harness */
 
@@ -719,6 +720,138 @@ describe('Filter response', () => {
     const freqs = logFrequencies(40);
     const smooth = octaveSmooth(power, fftSize, SR, freqs, 6);
     assert(smooth.every(Number.isFinite), 'finite');
+  });
+});
+
+describe('Limiter', () => {
+  const stereo = (fn, seconds = 1.5, rate = SR) => {
+    const n = Math.round(seconds * rate);
+    const l = new Float64Array(n);
+    const r = new Float64Array(n);
+    for (let i = 0; i < n; i++) { l[i] = fn(i); r[i] = fn(i + 7); }
+    return [l, r];
+  };
+
+  it('running minimum matches a brute-force search', () => {
+    const rng = mulberry32(42);
+    for (let trial = 0; trial < 200; trial++) {
+      const n = 1 + Math.floor(rng() * 50);
+      const w = 1 + Math.floor(rng() * 10);
+      const a = Float64Array.from({ length: n }, () => Math.round(rng() * 20));
+      const got = runningMinimum(a, w);
+      for (let i = 0; i < n; i++) {
+        let m = Infinity;
+        for (let k = i; k < Math.min(n, i + w); k++) m = Math.min(m, a[k]);
+        assert(got[i] === m, `index ${i}: ${got[i]} != ${m}`);
+      }
+    }
+  });
+
+  it('moving average covers the forward window', () => {
+    const got = movingAverage(Float64Array.from([1, 2, 3, 4, 5]), 2);
+    const expected = [1.5, 2.5, 3.5, 4.5, 5];
+    for (let i = 0; i < expected.length; i++) near(got[i], expected[i], 1e-12, `index ${i}`);
+  });
+
+  // These are the signals a sample-domain limiter gets wrong: their
+  // inter-sample peaks sit well above their sample peaks.
+  const pathological = {
+    'full-scale square': (i) => (Math.sin((2 * Math.PI * 220 * i) / SR) >= 0 ? 1 : -1),
+    'sine at SR/4, 45deg': (i) => Math.sin((2 * Math.PI * (SR / 4) * i) / SR + Math.PI / 4),
+    'sine at SR/3': (i) => Math.sin((2 * Math.PI * (SR / 3) * i) / SR + 0.7),
+    'impulse train': (i) => (i % 97 === 0 ? 1 : i % 97 === 1 ? -1 : 0),
+    'clipped mix': (i) => Math.max(-1, Math.min(1,
+      3 * (Math.sin((2 * Math.PI * 55 * i) / SR) + 0.6 * Math.sin((2 * Math.PI * 3000 * i) / SR + 1)))),
+    'dc plus sine': (i) => 0.5 + 0.5 * Math.sin((2 * Math.PI * 8000 * i) / SR),
+  };
+
+  for (const ceilingDb of [-0.3, -1]) {
+    it(`holds a ${ceilingDb} dBTP ceiling under +12 dB of gain`, () => {
+      for (const [name, fn] of Object.entries(pathological)) {
+        const result = limit(stereo(fn), SR, { ceilingDb, makeupDb: 12 });
+        const tp = measureTruePeak(result.channels, SR).max;
+        assert(tp <= ceilingDb + 0.02, `${name}: ${tp.toFixed(3)} dBTP exceeds ${ceilingDb}`);
+        for (const ch of result.channels) {
+          for (let i = 0; i < ch.length; i++) {
+            assert(Number.isFinite(ch[i]), `${name}: non-finite output`);
+          }
+        }
+      }
+    });
+  }
+
+  it('holds the ceiling at every sample rate', () => {
+    for (const rate of [44100, 48000, 88200, 96000]) {
+      const square = stereo((i) => (Math.sin((2 * Math.PI * 220 * i) / rate) >= 0 ? 1 : -1), 1, rate);
+      const result = limit(square, rate, { ceilingDb: -0.3, makeupDb: 9 });
+      const tp = measureTruePeak(result.channels, rate).max;
+      assert(tp <= -0.28, `${rate} Hz: ${tp.toFixed(3)} dBTP`);
+    }
+  });
+
+  it('leaves material below the ceiling untouched', () => {
+    const quiet = stereo((i) => 0.05 * Math.sin((2 * Math.PI * 440 * i) / SR));
+    const result = limit(quiet, SR, { ceilingDb: -1, makeupDb: 0 });
+    near(result.gainReductionDb, 0, 1e-9, 'gain reduction');
+    for (let i = 0; i < quiet[0].length; i++) {
+      near(result.channels[0][i], quiet[0][i], 1e-6, `sample ${i}`);
+    }
+  });
+
+  it('introduces no latency', () => {
+    // A transient must come out where it went in, or the A/B would drift.
+    const n = SR;
+    const click = new Float64Array(n);
+    click[12000] = 0.9;
+    const result = limit([click, click], SR, { ceilingDb: -1, makeupDb: 6 });
+    let peakIndex = 0;
+    for (let i = 0; i < n; i++) {
+      if (Math.abs(result.channels[0][i]) > Math.abs(result.channels[0][peakIndex])) peakIndex = i;
+    }
+    assert(peakIndex === 12000, `peak moved to ${peakIndex}`);
+    assert(result.latencySamples === 0, `${result.latencySamples} samples`);
+  });
+
+  it('survives silence and very short buffers', () => {
+    const silence = [new Float64Array(SR), new Float64Array(SR)];
+    const quiet = limit(silence, SR, { ceilingDb: -1, makeupDb: 12 });
+    assert(quiet.channels[0].every((v) => v === 0), 'silence should stay silent');
+    const tiny = [Float64Array.from([0.5, -0.5, 0.9]), Float64Array.from([0.5, -0.5, 0.9])];
+    const short = limit(tiny, SR, { ceilingDb: -1, makeupDb: 0 });
+    assert(short.channels[0].every(Number.isFinite), 'short buffer produced non-finite output');
+  });
+
+  it('moves the gain smoothly rather than stepping', () => {
+    // An abrupt gain change is audible as distortion on sustained material.
+    const n = SR;
+    const signal = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      signal[i] = i > n / 2 && i < n / 2 + 100 ? 1 : 0.02 * Math.sin((2 * Math.PI * 200 * i) / SR);
+    }
+    const makeup = Math.pow(10, 6 / 20);
+    const result = limit([signal, signal], SR, { ceilingDb: -1, makeupDb: 6 });
+    let maxStep = 0;
+    let previous = null;
+    for (let i = 0; i < n; i++) {
+      if (Math.abs(signal[i]) < 1e-9) { previous = null; continue; }
+      const g = result.channels[0][i] / (signal[i] * makeup);
+      if (previous !== null) maxStep = Math.max(maxStep, Math.abs(g - previous));
+      previous = g;
+    }
+    assert(maxStep < 0.01, `gain stepped by ${maxStep.toExponential(2)} in one sample`);
+  });
+
+  it('recovers after a peak rather than staying ducked', () => {
+    const n = SR * 2;
+    const signal = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      signal[i] = 0.3 * Math.sin((2 * Math.PI * 300 * i) / SR);
+      if (i > 1000 && i < 1100) signal[i] = 1;
+    }
+    const result = limit([signal, signal], SR, { ceilingDb: -1, makeupDb: 3 });
+    const makeup = Math.pow(10, 3 / 20);
+    const late = result.channels[0][n - 1000] / (signal[n - 1000] * makeup);
+    near(late, 1, 0.02, 'gain should be back to unity long after the peak');
   });
 });
 

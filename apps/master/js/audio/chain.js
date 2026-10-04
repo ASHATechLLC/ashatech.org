@@ -272,35 +272,19 @@ export function buildChain(ctx, stems, params, automation, options = {}) {
     node = shaper;
   }
 
-  // --- Limiter ------------------------------------------------------------
-  let limiterNode = null;
-  if (options.limiter !== false) {
-    limiterNode = new AudioWorkletNode(ctx, 'true-peak-limiter', {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      outputChannelCount: [2],
-      processorOptions: {
-        lookaheadMs: options.lookaheadMs ?? 5,
-        channelCount: 2,
-      },
-      parameterData: {
-        ceiling: options.ceiling ?? -1,
-        release: options.release ?? 90,
-        gain: options.makeupDb ?? 0,
-      },
-    });
-    node.connect(limiterNode);
-    limiterNode.connect(ctx.destination);
-  } else {
-    const trim = ctx.createGain();
-    trim.gain.value = Math.pow(10, (options.makeupDb || 0) / 20);
-    node.connect(trim);
-    trim.connect(ctx.destination);
-  }
+  // --- Output -------------------------------------------------------------
+  // The limiter is deliberately *not* part of this graph. It runs over the
+  // rendered buffer in plain JavaScript (see dsp/limiter.js), which keeps the
+  // chain free of AudioWorklet - the least portable corner of Web Audio, and
+  // the piece most likely to misbehave inside an embedded WebView.
+  const outputTrim = ctx.createGain();
+  outputTrim.gain.value = 1;
+  node.connect(outputTrim);
+  outputTrim.connect(ctx.destination);
 
   return {
     sources,
-    limiterNode,
+    outputTrim,
     eqNodes,
     bandHandles,
     glue,
@@ -325,7 +309,4 @@ export function estimateChainGainDb(params) {
   return mb + glue + eq * 0.5;
 }
 
-/** Latency the chain adds, in seconds (limiter look-ahead plus compressors). */
-export function chainLatency(options = {}) {
-  return (options.lookaheadMs ?? 5) / 1000;
-}
+

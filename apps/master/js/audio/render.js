@@ -13,9 +13,9 @@
  */
 
 import { measureLoudness, measureTruePeak, gainToDb } from '../dsp/loudness.js';
+import { limit } from '../dsp/limiter.js';
 import { buildChain, estimateChainGainDb, INTERNAL_REFERENCE_LUFS } from './chain.js';
 
-const WORKLET_URL = new URL('../../worklets/limiter.js', import.meta.url);
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
 /** Longest stem, in samples, at the working rate. */
@@ -28,14 +28,12 @@ export function programLength(stems) {
   return length;
 }
 
-async function createContext(sampleRate, length, needsWorklet = true) {
-  const ctx = new OfflineAudioContext({
+async function createContext(sampleRate, length) {
+  return new OfflineAudioContext({
     numberOfChannels: 2,
     length: Math.max(128, length),
     sampleRate,
   });
-  if (needsWorklet) await ctx.audioWorklet.addModule(WORKLET_URL);
-  return ctx;
 }
 
 /** Channels of an AudioBuffer as a plain array, for the measurement code. */
@@ -78,10 +76,11 @@ const latencyCache = new Map();
 /**
  * Measure how many samples the chain delays the signal by.
  *
- * The compressor nodes add an implementation-defined pre-delay on top of the
- * limiter's look-ahead, and that figure is not exposed anywhere, so we send a
- * quiet impulse through a neutrally-configured chain and look at where it
- * comes out. Knowing this is what lets the A/B comparison line up.
+ * The compressor nodes add an implementation-defined pre-delay that is not
+ * exposed anywhere, so we send a quiet impulse through a neutrally-configured
+ * chain and look at where it comes out. Knowing this is what lets the A/B
+ * comparison line up. (The limiter contributes nothing here: it compensates
+ * its own look-ahead.)
  */
 export async function probeChainLatency(sampleRate, options = {}) {
   const key = `${sampleRate}:${options.lookaheadMs ?? 5}`;
@@ -124,7 +123,7 @@ export async function probeChainLatency(sampleRate, options = {}) {
 export async function renderPremaster(stems, sampleRate) {
   const length = programLength(stems);
   if (length === 0) throw new Error('No audible stems to render');
-  const ctx = await createContext(sampleRate, length, false);
+  const ctx = await createContext(sampleRate, length);
   const bus = ctx.createGain();
   bus.gain.value = 1;
   for (const stem of stems) {
@@ -199,21 +198,25 @@ export async function renderMaster(job) {
     onProgress({ stage: 'render', pass: pass + 1, maxPasses, makeupDb });
 
     const ctx = await createContext(sampleRate, renderLength);
-    const reductionReports = [];
     const chain = buildChain(ctx, stems, params, automation, {
       ...options,
-      lookaheadMs,
-      release,
-      ceiling,
       inputTrimDb,
-      makeupDb,
     });
-    if (chain.limiterNode) {
-      chain.limiterNode.port.onmessage = (event) => reductionReports.push(event.data);
-    }
     chain.start();
     const raw = await ctx.startRendering();
-    const buffer = trimLeading(raw, latency, (ch, len, rate) => makeBuffer(ch, len, rate));
+    const aligned = trimLeading(raw, latency, (ch, len, rate) => makeBuffer(ch, len, rate));
+
+    // Limit the rendered buffer rather than a node inside the graph.
+    const limited = limit(channelsOf(aligned), sampleRate, {
+      ceilingDb: ceiling,
+      lookaheadMs,
+      releaseMs: release,
+      makeupDb,
+    });
+    const buffer = makeBuffer(2, aligned.length, sampleRate);
+    for (let c = 0; c < 2; c++) {
+      buffer.copyToChannel(limited.channels[Math.min(c, limited.channels.length - 1)], c);
+    }
 
     const channels = channelsOf(buffer);
     const loudness = measureLoudness(channels, sampleRate);
@@ -221,12 +224,10 @@ export async function renderMaster(job) {
     const measured = loudness.integrated;
     const error = target.lufs - measured;
 
-    const maxReduction = reductionReports.reduce(
-      (m, r) => Math.min(m, r.maxReductionDb ?? 0), 0,
-    );
     const result = {
       pass: pass + 1, makeupDb, loudness, truePeak, buffer, error,
-      gainReductionDb: maxReduction,
+      gainReductionDb: limited.gainReductionDb,
+      reductionEnvelope: limited.reductionEnvelope,
     };
     passes.push({
       pass: pass + 1, makeupDb, lufs: measured, truePeak: truePeak.max, error,
@@ -269,6 +270,7 @@ export async function renderMaster(job) {
     ),
     makeupDb: best.makeupDb,
     gainReductionDb: best.gainReductionDb,
+    reductionEnvelope: best.reductionEnvelope,
     passes,
     inputTrimDb,
     latencySamples: latency,

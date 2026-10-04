@@ -14,6 +14,7 @@
  */
 
 import { forwardBatch, parameterCount } from './mlp.js';
+import { createNativeRunner, isNativeShell } from './native.js';
 
 /** Rows per dispatch. The graph is compiled once for this fixed batch. */
 export const CHUNK = 128;
@@ -211,6 +212,14 @@ async function execute(context, style, graph, inBuf, outLength) {
 export async function createRunner(model, options = {}) {
   const notes = [];
   if (options.forceJs !== true) {
+    // Inside the native shell Core ML is the only route to the Neural
+    // Engine, so it is tried before WebNN (which WebKit does not implement).
+    try {
+      const native = await createNativeRunner(model, options, notes);
+      if (native) return native;
+    } catch (err) {
+      notes.push(`native backend error: ${err.message}`);
+    }
     try {
       const npu = await createNpuRunner(model, options, notes);
       if (npu) return npu;
@@ -241,6 +250,7 @@ export async function createRunner(model, options = {}) {
 /** Human-readable description of what ended up running the model. */
 export function describeDevice(info) {
   switch (info.device) {
+    case 'coreml': return 'Neural Engine (Core ML)';
     case 'npu': return 'NPU (WebNN neural accelerator)';
     case 'gpu': return 'GPU (WebNN)';
     case 'cpu': return 'CPU (WebNN optimised)';

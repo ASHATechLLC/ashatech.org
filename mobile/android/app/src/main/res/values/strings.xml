@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Asha Master</string>
+    <string name="title_activity_main">Asha Master</string>
+    <string name="package_name">org.ashatech.master</string>
+    <string name="custom_url_scheme">org.ashatech.master</string>
+</resources>

@@ -46,7 +46,9 @@ a { color: var(--accent); }
 .topbar {
   display: flex; align-items: center; justify-content: space-between;
   gap: 16px; flex-wrap: wrap;
-  padding: 14px 20px;
+  /* Clear the notch / Dynamic Island when running as an installed app. */
+  padding: calc(14px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right))
+           14px calc(20px + env(safe-area-inset-left));
   border-bottom: 1px solid var(--line);
   background: linear-gradient(180deg, #121a23, #0d1217);
   position: sticky; top: 0; z-index: 20;
@@ -83,7 +85,8 @@ a { color: var(--accent); }
 main {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 22px 20px 60px;
+  padding: 22px calc(20px + env(safe-area-inset-right)) calc(60px + env(safe-area-inset-bottom))
+           calc(20px + env(safe-area-inset-left));
   display: flex; flex-direction: column; gap: 18px;
 }
 
@@ -396,6 +399,27 @@ table.kv tr:last-child td { border-bottom: none; }
   .num { text-align: left; }
   .row-actions { justify-content: flex-start; }
   .metric dd { font-size: 17px; }
+}
+
+/* Touch devices: Apple's 44pt minimum, and sliders you can actually grab. */
+@media (pointer: coarse) {
+  button { min-height: 44px; padding: 11px 16px; }
+  .chip { min-height: 36px; }
+  .remove { min-width: 44px; min-height: 44px; }
+  .ab-btn { min-height: 38px; }
+  input[type="range"] { height: 34px; }
+  input[type="range"]::-webkit-slider-thumb { width: 24px; height: 24px; }
+  .toggle input { width: 20px; height: 20px; }
+  .target-card { min-height: 60px; }
+  /* Stop iOS zooming the page when a number field is focused. */
+  input[type="number"], input[type="text"], select { font-size: 16px; }
+}
+
+.memory-note {
+  margin: 10px 2px 0; padding: 9px 12px;
+  font-size: 12.5px; border-radius: 7px;
+  color: var(--amber); background: rgba(240, 166, 90, 0.08);
+  border: 1px solid rgba(240, 166, 90, 0.28);
 }
 
 @media (prefers-reduced-motion: reduce) {

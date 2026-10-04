@@ -49,7 +49,7 @@ The EBU Tech 3341 compliance cases are in the test suite and pass within the
 | Glue compressor | Slow, low ratio, across the whole bus |
 | Stereo width | Mid/side, widening correlated material and protecting mono compatibility |
 | Saturation | Soft clip with unity slope below the knee — a peak rounder, not a distortion stage |
-| Limiter | Look-ahead true-peak limiter as an AudioWorklet |
+| Limiter | Look-ahead true-peak limiter, applied offline over the rendered buffer |
 
 Two details worth knowing if you are reading the code:
 
@@ -59,10 +59,18 @@ Two details worth knowing if you are reading the code:
   bump into every master. See `BUTTERWORTH_Q_DB` in `js/dsp/response.js`.
 - **The limiter's gain envelope is bounded by its detector.** A one-pole
   attack approaches its target asymptotically, so smoothing alone always
-  lets a fraction of a dB through. Taking `min(smoothed, windowMinimum)`
-  keeps the release musical while making overshoot impossible. The test
-  suite pushes square waves and near-Nyquist sines through at +12 dB and
-  checks the ceiling holds.
+  lets a fraction of a dB through. Instead the envelope is a look-ahead
+  running minimum followed by a moving average, applied with a delay of
+  exactly one sample less than the look-ahead window — an arrangement where
+  every term of the average provably covers the sample it is applied to, so
+  the gain can never exceed what the detector asked for while still moving
+  smoothly. The test suite pushes square waves and near-Nyquist sines
+  through at +12 dB and checks the ceiling holds.
+- **The limiter is not an AudioWorklet.** It runs over the rendered buffer in
+  plain JavaScript. Everything renders offline anyway, so a real-time node
+  bought nothing, and AudioWorklet is the least portable corner of Web Audio
+  inside embedded WebViews. Moving it out also made it directly unit-testable
+  without a browser.
 
 Chain latency (compressor pre-delay plus limiter look-ahead) is measured at
 run time by sending a quiet impulse through a neutral copy of the chain, and
@@ -135,12 +143,12 @@ apps/master/
   index.html              interface
   app.css
   model/profiler.json     trained weights
-  worklets/limiter.js     look-ahead true-peak limiter (AudioWorklet)
   js/
     main.js               controller
     dsp/
       fft.js              radix-2 FFT, Welch spectra
       loudness.js         BS.1770-4 loudness, true peak
+      limiter.js          look-ahead true-peak limiter
       features.js         feature extraction, target curve, band layout
       response.js         analytic filter response (matches Web Audio exactly)
     nn/
@@ -159,6 +167,13 @@ apps/master/
       charts.js           spectrum, EQ curve, loudness timeline
       player.js           loudness-matched A/B playback
 ```
+
+## Native apps
+
+`mobile/` wraps this app as native iOS, macOS and Android builds, with a Core
+ML plugin so the profiler runs on Apple's Neural Engine — WebKit has no WebNN,
+so a web page has no route to it on Apple hardware. See
+[mobile/README.md](../../mobile/README.md).
 
 ## Development
 

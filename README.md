@@ -9,8 +9,11 @@ site — no build step, no framework, no server-side anything.
 - `apps/master/` — **Asha Master**, a stem mastering app that runs entirely
   in the browser, using the device's neural accelerator where one is
   available. See [its README](apps/master/README.md).
-- `tools/` — development scripts: a static server, the model trainer, and
-  the test suites.
+- `mobile/` — native iOS, macOS and Android shells for the app, built with
+  Capacitor, with a Core ML plugin so the profiler runs on Apple's Neural
+  Engine. See [its README](mobile/README.md).
+- `tools/` — development scripts: a static server, the model trainer, the
+  Core ML exporter, and the test suites.
 
 ## Development
 
@@ -28,3 +31,6 @@ is not where Playwright puts it.
 
 Deployment is whatever serves these files — the app needs no special
 configuration beyond correct `text/javascript` content types for `.js`.
+
+Building the native apps needs a Mac and is documented separately in
+`mobile/README.md`.

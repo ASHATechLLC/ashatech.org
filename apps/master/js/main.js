@@ -28,6 +28,19 @@ const fmtTime = (seconds) => {
   return `${m}:${String(s).padStart(2, '0')}`;
 };
 
+/**
+ * Rough ceiling on how much audio we will hold before warning.
+ *
+ * Everything lives in memory: the stems, the premaster, the master, and the
+ * limiter's scratch. An installed app on a phone gets a far smaller budget
+ * than a desktop browser and is killed outright when it overruns, so it is
+ * better to say so up front than to die halfway through a render.
+ */
+const MEMORY_BUDGET_MB = (() => {
+  const mobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '');
+  return mobile ? 700 : 2400;
+})();
+
 const state = {
   stems: [],
   targetKey: 'streaming',
@@ -63,7 +76,7 @@ async function refreshBackendBadge() {
     const p = await getProfiler({ forceJs: !state.preferNpu });
     label.textContent = p.describe;
     const device = p.backend?.device;
-    if (device === 'npu') badge.classList.add('is-npu');
+    if (device === 'npu' || device === 'coreml') badge.classList.add('is-npu');
     else if (device === 'gpu') badge.classList.add('is-gpu');
     else badge.classList.add('is-cpu');
     const notes = p.backend?.notes?.length ? `\n${p.backend.notes.join('\n')}` : '';
@@ -141,6 +154,26 @@ async function resampleBuffer(buffer, rate) {
   source.connect(ctx.destination);
   source.start(0);
   return ctx.startRendering();
+}
+
+/**
+ * Estimate peak memory for a run, in megabytes.
+ *
+ * Audio is Float32 per channel: stems as decoded, plus the premaster, plus
+ * the rendered master, plus roughly two track-length scratch arrays inside
+ * the limiter.
+ */
+function estimateMemoryMb() {
+  const bytesPerSecond = state.sampleRate * 2 * 4;
+  let stems = 0;
+  let longest = 0;
+  for (const stem of state.stems) {
+    stems += stem.buffer.duration * bytesPerSecond;
+    if (!stem.mute) longest = Math.max(longest, stem.buffer.duration);
+  }
+  // premaster + master + limiter scratch (two Float32 arrays, one channel wide)
+  const working = longest * bytesPerSecond * 2 + longest * state.sampleRate * 4 * 2;
+  return (stems + working) / 1048576;
 }
 
 function renderStems() {
@@ -228,10 +261,32 @@ function renderStems() {
   if (nameField && !nameField.value) nameField.placeholder = suggestProjectName() || 'master';
   const audible = state.stems.filter((s) => !s.mute);
   const longest = audible.reduce((m, s) => Math.max(m, s.buffer.duration), 0);
+  const memoryMb = estimateMemoryMb();
   $('stem-summary').textContent = state.stems.length
     ? `${audible.length} of ${state.stems.length} stem${state.stems.length === 1 ? '' : 's'} audible`
       + ` · programme length ${fmtTime(longest)} · working at ${(state.sampleRate / 1000).toFixed(1)} kHz`
+      + ` · about ${memoryMb < 1024 ? `${Math.round(memoryMb)} MB` : `${(memoryMb / 1024).toFixed(1)} GB`} of memory`
     : '';
+
+  let note = $('memory-note');
+  if (memoryMb > MEMORY_BUDGET_MB * 0.75 && state.stems.length) {
+    if (!note) {
+      note = document.createElement('p');
+      note.id = 'memory-note';
+      note.className = 'memory-note';
+      $('stem-summary').after(note);
+    }
+    const over = memoryMb > MEMORY_BUDGET_MB;
+    note.textContent = over
+      ? `This session needs more memory than this device is likely to give the app`
+        + ` (about ${Math.round(memoryMb)} MB against a safe budget near ${MEMORY_BUDGET_MB} MB).`
+        + ` Master in sections, drop a lower sample rate, or remove a stem — otherwise`
+        + ` the render may be cut short.`
+      : `This session is close to the memory this device will comfortably give the app.`
+        + ` If the render stops unexpectedly, try a lower sample rate or fewer stems.`;
+  } else if (note) {
+    note.remove();
+  }
 }
 
 function sliderCell(stem, key, min, max, step, format, className = 'ctrl') {

@@ -82,23 +82,6 @@ for (const target of targets) {
     `worst ${worstBand.hz}Hz ${worstBand.db} dB vs makeup ${r.master.makeupDb.toFixed(1)}`);
 }
 
-// --- Limiter stress ------------------------------------------------------
-for (const rate of [44100, 48000, 96000]) {
-  console.log(`\n=== limiter stress @ ${rate / 1000} kHz ===`);
-  const stress = await page.evaluate(
-    (sampleRate) => window.limiterStress({ ceiling: -0.3, gain: 12, sampleRate, seconds: 2 }),
-    rate,
-  );
-  for (const r of stress.results) {
-    console.log(`  ${r.name.padEnd(22)} in ${r.inputTruePeak.toFixed(2)} dBTP`
-      + ` -> out ${r.truePeak.toFixed(3)} dBTP (sample ${r.samplePeak.toFixed(2)})`
-      + ` ${r.overBy > 0 ? `OVER by ${r.overBy.toFixed(3)}` : `${(-r.overBy).toFixed(3)} under`}`);
-    check(`ceiling held: ${r.name}`, r.truePeak <= stress.ceiling + 0.02,
-      `${r.truePeak.toFixed(3)} vs ${stress.ceiling}`);
-    check(`finite output: ${r.name}`, r.nonFinite === 0, `${r.nonFinite} bad samples`);
-  }
-}
-
 if (errors.length) {
   console.log(`\nConsole/page errors:\n${errors.map((e) => `  ${e}`).join('\n')}`);
   failures += errors.length;
