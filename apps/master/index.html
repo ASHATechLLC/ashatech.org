@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Asha Master — on-device stem mastering</title>
+<meta name="description" content="Upload your stems and master them in the browser. Analysis and mastering decisions run on your own device, using its neural accelerator (NPU) when one is available. Nothing is uploaded.">
+<link rel="stylesheet" href="app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f1419'/%3E%3Cg fill='%234fd1c5'%3E%3Crect x='6' y='13' width='3' height='6' rx='1.5'/%3E%3Crect x='11.5' y='8' width='3' height='16' rx='1.5'/%3E%3Crect x='17' y='11' width='3' height='10' rx='1.5'/%3E%3Crect x='22.5' y='6' width='3' height='20' rx='1.5'/%3E%3C/g%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+      <g fill="currentColor">
+        <rect x="6" y="13" width="3" height="6" rx="1.5"/>
+        <rect x="11.5" y="8" width="3" height="16" rx="1.5"/>
+        <rect x="17" y="11" width="3" height="10" rx="1.5"/>
+        <rect x="22.5" y="6" width="3" height="20" rx="1.5"/>
+      </g>
+    </svg>
+    <div>
+      <h1>Asha Master</h1>
+      <p class="tagline">Stem mastering that runs on your device</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <button type="button" class="badge" id="backend-badge" aria-describedby="backend-detail">
+      <span class="badge-dot" id="backend-dot"></span>
+      <span id="backend-label">detecting compute…</span>
+    </button>
+    <a class="home-link" href="../../index.html">Asha Technology</a>
+  </div>
+</header>
+
+<main>
+  <p class="privacy-note">
+    Your audio never leaves this device. Decoding, analysis, the neural
+    profiler and rendering all run locally in your browser — there is no
+    server to upload to.
+  </p>
+
+  <!-- 1. Stems -->
+  <section class="panel" aria-labelledby="stems-heading">
+    <div class="panel-head">
+      <h2 id="stems-heading"><span class="step">1</span> Stems</h2>
+      <div class="panel-actions">
+        <button type="button" id="clear-stems" class="ghost" hidden>Remove all</button>
+      </div>
+    </div>
+
+    <div id="dropzone" class="dropzone" tabindex="0" role="button"
+         aria-label="Add stem files by dropping them here or pressing Enter to browse">
+      <svg viewBox="0 0 24 24" aria-hidden="true" class="drop-icon">
+        <path d="M12 16V4m0 0L8 8m4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+      <p class="drop-title">Drop your stems here</p>
+      <p class="drop-sub">WAV, AIFF, FLAC, MP3, M4A or OGG — or <span class="link">browse files</span></p>
+      <input type="file" id="file-input" multiple accept="audio/*,.wav,.aiff,.aif,.flac,.mp3,.m4a,.ogg,.opus" hidden>
+    </div>
+
+    <div id="stem-list-wrap" hidden>
+      <table class="stems" id="stem-list">
+        <thead>
+          <tr>
+            <th scope="col">Stem</th>
+            <th scope="col" class="num">Length</th>
+            <th scope="col">Level</th>
+            <th scope="col">Pan</th>
+            <th scope="col" class="num">Peak</th>
+            <th scope="col"><span class="sr-only">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <p class="hint" id="stem-summary"></p>
+    </div>
+  </section>
+
+  <!-- 2. Target -->
+  <section class="panel" aria-labelledby="target-heading">
+    <div class="panel-head">
+      <h2 id="target-heading"><span class="step">2</span> Delivery target</h2>
+    </div>
+    <div class="target-grid" id="target-grid" role="radiogroup" aria-labelledby="target-heading"></div>
+
+    <details class="advanced">
+      <summary>Advanced</summary>
+      <div class="field-grid">
+        <label>
+          <span>Loudness target</span>
+          <span class="with-unit">
+            <input type="number" id="custom-lufs" step="0.5" min="-30" max="-5">
+            <em>LUFS</em>
+          </span>
+        </label>
+        <label>
+          <span>True-peak ceiling</span>
+          <span class="with-unit">
+            <input type="number" id="custom-ceiling" step="0.1" min="-6" max="0">
+            <em>dBTP</em>
+          </span>
+        </label>
+        <label>
+          <span>Sample rate</span>
+          <select id="sample-rate">
+            <option value="44100">44.1 kHz</option>
+            <option value="48000" selected>48 kHz</option>
+            <option value="88200">88.2 kHz</option>
+            <option value="96000">96 kHz</option>
+          </select>
+        </label>
+        <label>
+          <span>Export bit depth</span>
+          <select id="bit-depth">
+            <option value="16">16-bit (dithered)</option>
+            <option value="24" selected>24-bit</option>
+            <option value="32">32-bit float</option>
+          </select>
+        </label>
+        <label>
+          <span>Limiter look-ahead</span>
+          <span class="with-unit">
+            <input type="number" id="lookahead" step="1" min="1" max="20" value="5">
+            <em>ms</em>
+          </span>
+        </label>
+        <label>
+          <span>Limiter release</span>
+          <span class="with-unit">
+            <input type="number" id="limiter-release" step="10" min="10" max="500" value="90">
+            <em>ms</em>
+          </span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <label class="toggle">
+          <input type="checkbox" id="use-automation" checked>
+          <span>Follow the arrangement (time-varying decisions)</span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="prefer-npu" checked>
+          <span>Use the neural accelerator when available</span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="force-rulebook">
+          <span>Bypass the model, use the rulebook directly</span>
+        </label>
+      </div>
+    </details>
+  </section>
+
+  <!-- 3. Master -->
+  <section class="panel" aria-labelledby="run-heading">
+    <div class="panel-head">
+      <h2 id="run-heading"><span class="step">3</span> Master</h2>
+    </div>
+    <div class="run-row">
+      <button type="button" id="run" class="primary" disabled>Master my stems</button>
+      <div class="progress" id="progress" hidden>
+        <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+        <p class="progress-label" id="progress-label"></p>
+      </div>
+    </div>
+    <p class="error" id="error" hidden role="alert"></p>
+  </section>
+
+  <!-- 4. Results -->
+  <section class="panel results" id="results" hidden aria-labelledby="results-heading">
+    <div class="panel-head">
+      <h2 id="results-heading"><span class="step">4</span> Result</h2>
+      <div class="panel-actions export-actions">
+        <label class="name-field">
+          <span class="sr-only">Master name</span>
+          <input type="text" id="project-name" placeholder="master" autocomplete="off"
+                 spellcheck="false" aria-label="Name for the exported file">
+        </label>
+        <button type="button" id="download" class="primary small">Download master</button>
+      </div>
+    </div>
+
+    <div class="metrics" id="metrics"></div>
+
+    <div class="player" id="player">
+      <button type="button" id="play" class="play" aria-label="Play">
+        <svg viewBox="0 0 24 24" aria-hidden="true" class="icon-play"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true" class="icon-pause" hidden><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" fill="currentColor"/></svg>
+      </button>
+      <div class="ab" role="radiogroup" aria-label="Compare versions">
+        <button type="button" data-version="before" class="ab-btn">Premaster</button>
+        <button type="button" data-version="after" class="ab-btn is-active">Master</button>
+      </div>
+      <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Playback position">
+      <span class="time" id="time">0:00 / 0:00</span>
+      <label class="toggle compact">
+        <input type="checkbox" id="level-match" checked>
+        <span>Match levels</span>
+      </label>
+    </div>
+
+    <div class="charts">
+      <figure class="chart">
+        <figcaption>
+          Spectral balance
+          <span class="legend">
+            <i class="swatch before"></i>premaster
+            <i class="swatch target"></i>target
+            <i class="swatch after"></i>master
+          </span>
+        </figcaption>
+        <canvas id="chart-spectrum" height="220"></canvas>
+      </figure>
+      <figure class="chart">
+        <figcaption>Corrective EQ applied</figcaption>
+        <canvas id="chart-eq" height="180"></canvas>
+      </figure>
+      <figure class="chart wide">
+        <figcaption>
+          Short-term loudness
+          <span class="legend">
+            <i class="swatch before"></i>premaster
+            <i class="swatch after"></i>master
+            <i class="swatch target"></i>target
+          </span>
+        </figcaption>
+        <canvas id="chart-loudness" height="180"></canvas>
+      </figure>
+    </div>
+
+    <details class="decisions" open>
+      <summary>What it decided, and why</summary>
+      <div id="decisions"></div>
+    </details>
+
+    <details class="diagnostics">
+      <summary>Diagnostics</summary>
+      <div id="diagnostics"></div>
+    </details>
+  </section>
+
+  <section class="panel about" aria-labelledby="about-heading">
+    <div class="panel-head"><h2 id="about-heading">How this works</h2></div>
+    <div class="about-grid">
+      <div>
+        <h3>Measurement</h3>
+        <p>
+          Loudness is measured to ITU-R BS.1770-4 — K-weighted, gated
+          integrated LUFS, with short-term loudness and loudness range to
+          EBU&nbsp;R128. Peaks are true peaks, found by 4× oversampling, so
+          what a streaming service measures is what you see here.
+        </p>
+      </div>
+      <div>
+        <h3>The decisions</h3>
+        <p>
+          A small neural network reads 26 features of your mix — spectral
+          balance against a target curve, crest factor, loudness range,
+          stereo behaviour, transient density — and returns the EQ,
+          compression, width and saturation settings. It runs once on the
+          whole track and once per half-second so the chain can follow the
+          arrangement.
+        </p>
+      </div>
+      <div>
+        <h3>On-device compute</h3>
+        <p>
+          The model runs through WebNN on your machine's neural accelerator
+          when there is one: the NPU on recent Intel, AMD and Snapdragon
+          laptops, or the Neural Engine on Apple silicon. Failing that it
+          falls back to the GPU, then to plain JavaScript. The badge at the
+          top tells you which is in use.
+        </p>
+      </div>
+      <div>
+        <h3>Honest about the model</h3>
+        <p>
+          The shipped network is distilled from an explicit, readable
+          mastering rulebook — not trained on commercial masters. You can read
+          the rules, and you can switch the model off and run them directly.
+          It is a careful starting point, not a replacement for a mastering
+          engineer.
+        </p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="sitefoot">
+  <p>&copy; Asha Technology LLC · <a href="../../index.html">ashatech.org</a></p>
+</footer>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "ashatech.org",
+  "private": true,
+  "type": "module",
+  "description": "Asha Technology LLC website and web apps. Static site, no build step.",
+  "scripts": {
+    "train": "node tools/train-profiler.mjs",
+    "test": "node tools/test/run.mjs",
+    "e2e": "node tools/e2e/run.mjs",
+    "serve": "node tools/serve.mjs"
+  }
+}

@@ -1,0 +1,5 @@
+node_modules/
+package-lock.json
+test-stems/
+*.log
+.DS_Store

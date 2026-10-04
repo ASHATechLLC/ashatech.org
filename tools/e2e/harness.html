@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>pipeline harness</title></head>
+<body>
+<script type="module">
+import { renderPremaster, renderMaster, channelsOf, probeChainLatency } from '../../apps/master/js/audio/render.js';
+import { analyse } from '../../apps/master/js/audio/analyse.js';
+import { profile, getProfiler } from '../../apps/master/js/nn/profiler.js';
+import { TARGETS } from '../../apps/master/js/nn/rulebook.js';
+import { measureLoudness, measureTruePeak } from '../../apps/master/js/dsp/loudness.js';
+import { encodeWav } from '../../apps/master/js/audio/wav.js';
+import { welchPower } from '../../apps/master/js/dsp/fft.js';
+import { bandPower, BAND_CENTERS } from '../../apps/master/js/dsp/features.js';
+
+const SR = 48000;
+
+/** Build a set of synthetic stems that behave like a real session. */
+function makeStems(seconds = 12) {
+  const n = SR * seconds;
+  const mk = (name, fn) => {
+    const ctx = new OfflineAudioContext({ numberOfChannels: 2, length: n, sampleRate: SR });
+    const buf = ctx.createBuffer(2, n, SR);
+    const L = buf.getChannelData(0), R = buf.getChannelData(1);
+    fn(L, R, n);
+    return { name, buffer: buf, gainDb: 0, pan: 0, mute: false };
+  };
+  let seed = 12345;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296 * 2 - 1; };
+
+  const drums = mk('drums', (L, R, n) => {
+    for (let i = 0; i < n; i++) {
+      const t = i / SR;
+      const beat = (t * 2) % 1;            // 120 bpm
+      const kick = Math.sin(2*Math.PI*52*t) * Math.exp(-beat * 16) * 0.85;
+      const snarePos = ((t * 2) + 0.5) % 1;
+      const snare = (rnd() * 0.5 + Math.sin(2*Math.PI*190*t) * 0.3) * Math.exp(-snarePos * 28) * 0.5;
+      const hatPos = (t * 4) % 1;
+      const hat = rnd() * Math.exp(-hatPos * 90) * 0.22;
+      L[i] = kick + snare + hat * 0.9;
+      R[i] = kick + snare * 0.95 + hat;
+    }
+  });
+  const bass = mk('bass', (L, R, n) => {
+    const notes = [41.2, 55, 49, 36.7];
+    for (let i = 0; i < n; i++) {
+      const t = i / SR;
+      const f = notes[Math.floor(t / 2) % notes.length];
+      const env = Math.exp(-((t * 2) % 1) * 1.2);
+      const v = (Math.sin(2*Math.PI*f*t) * 0.8 + Math.sin(2*Math.PI*f*2*t) * 0.2) * env * 0.55;
+      L[i] = v; R[i] = v;
+    }
+  });
+  const keys = mk('keys', (L, R, n) => {
+    const chord = [220, 277.2, 329.6, 440];
+    for (let i = 0; i < n; i++) {
+      const t = i / SR;
+      let v = 0;
+      for (let k = 0; k < chord.length; k++) v += Math.sin(2*Math.PI*chord[k]*t + k) / chord.length;
+      const env = 0.5 + 0.5 * Math.sin(2*Math.PI*0.25*t);
+      L[i] = v * env * 0.3;
+      R[i] = v * env * 0.28 + rnd() * 0.004;  // slight decorrelation
+    }
+  });
+  const vox = mk('vox', (L, R, n) => {
+    for (let i = 0; i < n; i++) {
+      const t = i / SR;
+      const f = 180 + 40 * Math.sin(2*Math.PI*0.7*t);
+      let v = 0;
+      for (let h = 1; h <= 8; h++) v += Math.sin(2*Math.PI*f*h*t) / (h * 1.5);
+      // breathy top end
+      v += rnd() * 0.05;
+      const phrase = t % 4 < 2.6 ? 1 : 0.02;
+      L[i] = v * 0.28 * phrase;
+      R[i] = v * 0.28 * phrase;
+    }
+  });
+  return [drums, bass, keys, vox];
+}
+
+window.runPipeline = async (opts = {}) => {
+  const log = [];
+  const targetKey = opts.target || 'streaming';
+  const target = TARGETS[targetKey];
+  const stems = makeStems(opts.seconds || 12);
+
+  const t0 = performance.now();
+  const premaster = await renderPremaster(stems, SR);
+  const tPre = performance.now() - t0;
+
+  const preChannels = channelsOf(premaster);
+  const preLoud = measureLoudness(preChannels, SR);
+  const prePeak = measureTruePeak(preChannels, SR);
+
+  const t1 = performance.now();
+  const analysis = await analyse(preChannels, SR, { targetLufs: target.lufs });
+  const tAnalyse = performance.now() - t1;
+
+  const profiler = await getProfiler();
+  const t2 = performance.now();
+  const decision = await profile(analysis, analysis.sections, target);
+  const tProfile = performance.now() - t2;
+
+  const latency = await probeChainLatency(SR, { lookaheadMs: 5 });
+
+  const t3 = performance.now();
+  const master = await renderMaster({
+    stems, params: decision.global, automation: decision.automation,
+    target, sampleRate: SR, premasterLufs: preLoud.integrated,
+    options: { lookaheadMs: 5, release: 90 },
+  });
+  const tRender = performance.now() - t3;
+
+  const postChannels = channelsOf(master.buffer);
+  let nonFinite = 0;
+  for (const ch of postChannels) {
+    for (let i = 0; i < ch.length; i++) if (!Number.isFinite(ch[i])) nonFinite++;
+  }
+
+  // Spectral change introduced by the chain, per band.
+  const monoOf = (chs) => {
+    const out = new Float64Array(chs[0].length);
+    for (let i = 0; i < out.length; i++) out[i] = (chs[0][i] + chs[1][i]) / 2;
+    return out;
+  };
+  const preBands = bandPower(welchPower(monoOf(preChannels), 4096).power, 4096, SR);
+  const postBands = bandPower(welchPower(monoOf(postChannels), 4096).power, 4096, SR);
+  const bandDelta = Array.from(preBands, (p, i) =>
+    10 * Math.log10((postBands[i] + 1e-20) / (p + 1e-20)));
+
+  const wav = encodeWav(master.buffer, { bitDepth: 24 });
+
+  return {
+    backend: decision.backend,
+    describe: decision.describe,
+    modelParams: profiler.parameters || 0,
+    timings: {
+      premasterMs: tPre, analyseMs: tAnalyse, profileMs: tProfile,
+      renderMs: tRender, inferenceMs: decision.inferenceMs,
+      analysisWorker: analysis.inline ? 'inline' : 'worker',
+    },
+    premaster: {
+      lufs: preLoud.integrated, truePeak: prePeak.max, lra: preLoud.lra,
+      plr: prePeak.max - preLoud.integrated,
+    },
+    master: {
+      lufs: master.loudness.integrated, truePeak: master.truePeak.max,
+      samplePeak: master.samplePeak, lra: master.loudness.lra,
+      makeupDb: master.makeupDb, gainReductionDb: master.gainReductionDb,
+      converged: master.converged, passes: master.passes,
+      inputTrimDb: master.inputTrimDb,
+      plr: master.truePeak.max - master.loudness.integrated,
+      durationSec: master.buffer.duration,
+    },
+    target: { lufs: target.lufs, ceiling: target.ceiling },
+    latencySamples: latency,
+    nonFinite,
+    sections: analysis.sections.length,
+    automationRows: decision.automation.length,
+    globalParams: decision.global,
+    bandDelta: bandDelta.map((v, i) => ({ hz: Math.round(BAND_CENTERS[i]), db: Number(v.toFixed(2)) })),
+    wavBytes: wav.size,
+    premasterDuration: premaster.duration,
+    log,
+  };
+};
+window.harnessReady = true;
+</script>
+</body>
+</html>
+<script type="module">
+import { biquadCoefficients, biquadMagnitudeDb, BUTTERWORTH_Q_DB } from '../../apps/master/js/dsp/response.js';
+import { EQ_BANDS } from '../../apps/master/js/dsp/features.js';
+
+/**
+ * Cross-check the analytic response against what BiquadFilterNode actually
+ * does, so the curve the UI draws is the curve that gets rendered.
+ */
+/** The 3-band split must recombine flat, or every master gets a crossover bump. */
+window.checkCrossoverSum = () => {
+  const SR = 48000;
+  const freqs = [];
+  for (let i = 0; i <= 200; i++) freqs.push(Math.pow(2, Math.log2(20) + (Math.log2(20000) - Math.log2(20)) * i / 200));
+  const CROSS = [180, 2200];
+  const lr = (type, f) => {
+    const c = biquadCoefficients(type, f, BUTTERWORTH_Q_DB, 0, SR);
+    return (hz) => 2 * biquadMagnitudeDb(c, hz, SR); // two cascaded sections
+  };
+  const lowB = lr('lowpass', CROSS[0]);
+  const midHp = lr('highpass', CROSS[0]);
+  const midLp = lr('lowpass', CROSS[1]);
+  const highB = lr('highpass', CROSS[1]);
+  let worst = 0, worstHz = 0;
+  const points = [];
+  for (const hz of freqs) {
+    // Bands are summed in the time domain; LR4 sections are in phase at
+    // crossover, so magnitudes add linearly there.
+    const a = Math.pow(10, lowB(hz) / 20);
+    const b = Math.pow(10, (midHp(hz) + midLp(hz)) / 20);
+    const c = Math.pow(10, highB(hz) / 20);
+    const sumDb = 20 * Math.log10(a + b + c);
+    points.push({ hz: Math.round(hz), db: Number(sumDb.toFixed(3)) });
+    if (Math.abs(sumDb) > Math.abs(worst)) { worst = sumDb; worstHz = Math.round(hz); }
+  }
+  return { worstDb: Number(worst.toFixed(3)), worstHz, points };
+};
+
+window.checkResponse = async () => {
+  const SR = 48000;
+  const ctx = new OfflineAudioContext({ numberOfChannels: 1, length: 128, sampleRate: SR });
+  const freqs = new Float32Array([30, 60, 120, 250, 500, 1000, 2000, 4000, 8000, 14000, 18000]);
+  const results = [];
+  const cases = [
+    ...EQ_BANDS.map((b, i) => ({ ...b, gain: [4, -3, 2.5, -5, 3, -2, 4.5, -4][i] })),
+    { type: 'lowpass', freq: 180, q: BUTTERWORTH_Q_DB, gain: 0 },
+    { type: 'highpass', freq: 2200, q: BUTTERWORTH_Q_DB, gain: 0 },
+  ];
+  for (const c of cases) {
+    const node = ctx.createBiquadFilter();
+    node.type = c.type;
+    node.frequency.value = c.freq;
+    node.Q.value = c.q;
+    node.gain.value = c.gain;
+    const mag = new Float32Array(freqs.length);
+    const phase = new Float32Array(freqs.length);
+    node.getFrequencyResponse(freqs, mag, phase);
+    const coeffs = biquadCoefficients(c.type, c.freq, c.q, c.gain, SR);
+    let maxDiff = 0;
+    for (let i = 0; i < freqs.length; i++) {
+      const native = 20 * Math.log10(Math.max(1e-9, mag[i]));
+      const ours = biquadMagnitudeDb(coeffs, freqs[i], SR);
+      maxDiff = Math.max(maxDiff, Math.abs(native - ours));
+    }
+    results.push({ type: c.type, freq: c.freq, gain: c.gain, maxDiffDb: Number(maxDiff.toFixed(5)) });
+  }
+  return results;
+};
+</script>
+<script type="module">
+import { buildChain } from '../../apps/master/js/audio/chain.js';
+import { measureTruePeak, measureSamplePeak, measureLoudness } from '../../apps/master/js/dsp/loudness.js';
+
+const WORKLET = new URL('../../apps/master/worklets/limiter.js', import.meta.url);
+
+const NEUTRAL = {
+  eq: [0,0,0,0,0,0,0,0],
+  mb: [{threshold:0,ratio:1},{threshold:0,ratio:1},{threshold:0,ratio:1}],
+  glue: {threshold:0, ratio:1}, width: 1, drive: 0,
+};
+
+/**
+ * Push pathological material through the limiter at high gain and check the
+ * true-peak ceiling actually holds. Square waves and sines near Nyquist have
+ * inter-sample peaks well above their sample peaks, which is exactly what a
+ * sample-domain limiter would miss.
+ */
+window.limiterStress = async (opts = {}) => {
+  const SR = opts.sampleRate || 48000;
+  const seconds = opts.seconds || 3;
+  const ceiling = opts.ceiling ?? -0.3;
+  const gain = opts.gain ?? 12;
+  const n = SR * seconds;
+
+  const signals = {
+    'full-scale square': (i) => (Math.sin(2*Math.PI*220*i/SR) >= 0 ? 1 : -1),
+    'sine at SR/4, 45deg': (i) => Math.sin(2*Math.PI*(SR/4)*i/SR + Math.PI/4),
+    'sine at SR/3': (i) => Math.sin(2*Math.PI*(SR/3)*i/SR + 0.7),
+    'impulse train': (i) => (i % 97 === 0 ? 1 : (i % 97 === 1 ? -1 : 0)),
+    'clipped mix': (i) => Math.max(-1, Math.min(1,
+      3*(Math.sin(2*Math.PI*55*i/SR) + 0.6*Math.sin(2*Math.PI*3000*i/SR+1)))),
+    'dc plus sine': (i) => 0.5 + 0.5*Math.sin(2*Math.PI*8000*i/SR),
+  };
+
+  const results = [];
+  for (const [name, fn] of Object.entries(signals)) {
+    const ctx = new OfflineAudioContext({ numberOfChannels: 2, length: n + SR, sampleRate: SR });
+    await ctx.audioWorklet.addModule(WORKLET);
+    const buf = ctx.createBuffer(2, n, SR);
+    const L = buf.getChannelData(0), R = buf.getChannelData(1);
+    for (let i = 0; i < n; i++) { L[i] = fn(i); R[i] = fn(i + 7); }
+
+    const inTp = measureTruePeak([L, R], SR).max;
+    const chain = buildChain(ctx, [{ buffer: buf, gainDb: 0, pan: 0 }], NEUTRAL, [], {
+      inputTrimDb: 0, makeupDb: gain, ceiling, lookaheadMs: opts.lookaheadMs ?? 5,
+      release: 90, useAutomation: false,
+    });
+    chain.start();
+    const out = await ctx.startRendering();
+    const chs = [out.getChannelData(0), out.getChannelData(1)];
+    const tp = measureTruePeak(chs, SR).max;
+    const sp = measureSamplePeak(chs).max;
+    let bad = 0;
+    for (const ch of chs) for (let i = 0; i < ch.length; i++) if (!Number.isFinite(ch[i])) bad++;
+    results.push({
+      name, inputTruePeak: inTp, truePeak: tp, samplePeak: sp,
+      overBy: tp - ceiling, nonFinite: bad,
+      lufs: measureLoudness(chs, SR).integrated,
+    });
+  }
+  return { ceiling, gain, sampleRate: SR, results };
+};
+</script>
